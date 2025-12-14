@@ -1,0 +1,34 @@
+server:
+  port: 8082
+
+spring:
+  application:
+    name: fake-detector-bot
+
+  datasource:
+    url: jdbc:postgresql://localhost:5433/fakedetector
+    username: postgres
+    password: postgres
+    driver-class-name: org.postgresql.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+
+telegram:
+  bot:
+    username: Fake_Detectorbot
+    token: 8380238258:AAGFLg-AnDVkZObny-GLC9m9npE4tny8i04
+
+ollama:
+  url: http://localhost:11434
+  model: gemma2:2b
+  timeout: 60
+
+analysis:
+  fake-threshold: 40
+  warning-threshold: 70
