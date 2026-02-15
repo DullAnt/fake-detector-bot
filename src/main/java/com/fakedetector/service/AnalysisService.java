@@ -1,156 +1,155 @@
 package com.fakedetector.service;
 
 import com.fakedetector.entity.AnalysisResult;
+import com.fakedetector.UserVote.UserVote;
 import com.fakedetector.repository.AnalysisRepository;
+import com.fakedetector.UserVote.UserVoteRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
+@RequiredArgsConstructor
 public class AnalysisService {
-    
-    private final OllamaService ollamaService;
+
     private final AnalysisRepository repository;
-    
-    @Value("${analysis.fake-threshold}")
-    private int fakeThreshold;
-    
-    @Value("${analysis.warning-threshold}")
-    private int warningThreshold;
-    
-    /**
-     * Анализирует пост и сохраняет результат
-     */
-    public AnalysisResult analyzePost(Long channelId, Long messageId, String postText) {
-        log.info("Начинаем анализ поста: channelId={}, messageId={}", channelId, messageId);
-        
-        // Проверяем, не анализировали ли уже
-        Optional<AnalysisResult> existing = repository.findByChannelIdAndMessageId(channelId, messageId);
-        if (existing.isPresent()) {
-            log.info("Пост уже был проанализирован");
-            return existing.get();
-        }
-        
-        // Анализируем текст новости
-        OllamaService.AnalysisResponse response = ollamaService.analyzeNews(postText);
-        
-        // Определяем вердикт
-        AnalysisResult.Verdict verdict = determineVerdict(response.score());
-        
-        // Создаём и сохраняем результат
-        AnalysisResult result = AnalysisResult.builder()
-                .channelId(channelId)
-                .messageId(messageId)
-                .postText(truncateText(postText, 500))
-                .credibilityScore(response.score())
-                .finalScore(response.score())
-                .verdict(verdict)
-                .analysisDetails(response.reason())
-                .build();
-        
-        result = repository.save(result);
-        log.info("Анализ завершён: score={}, verdict={}", response.score(), verdict);
-        
-        return result;
-    }
-    
-    /**
-     * Обновляет анализ с учётом комментариев
-     */
-    public AnalysisResult updateWithComments(Long channelId, Long messageId, String comments) {
-        Optional<AnalysisResult> existing = repository.findByChannelIdAndMessageId(channelId, messageId);
-        
-        if (existing.isEmpty()) {
-            log.warn("Не найден анализ для обновления: channelId={}, messageId={}", channelId, messageId);
-            return null;
-        }
-        
-        AnalysisResult result = existing.get();
-        
-        // Анализируем комментарии
-        int commentsScore = ollamaService.analyzeComments(comments);
-        
-        if (commentsScore >= 0) {
-            result.setCommentsScore(commentsScore);
-            
-            // Пересчитываем финальный скор (70% пост + 30% комментарии)
-            int finalScore = (int) (result.getCredibilityScore() * 0.7 + commentsScore * 0.3);
-            result.setFinalScore(finalScore);
-            result.setVerdict(determineVerdict(finalScore));
-            
-            result = repository.save(result);
-            log.info("Обновлён анализ с комментариями: finalScore={}", finalScore);
-        }
-        
-        return result;
-    }
-    
-    /**
-     * Асинхронный анализ с callback
-     */
+    private final UserVoteRepository userVoteRepository;
+    private final ExternalApiService externalApiService;
+
     @Async
-    public void analyzePostAsync(Long channelId, Long messageId, String postText, 
-                                  Consumer<AnalysisResult> callback) {
-        AnalysisResult result = analyzePost(channelId, messageId, postText);
+    public void analyzePostAsync(Long chatId, Long messageId, String text, Consumer<AnalysisResult> callback) {
+        log.info("  Начинаю полный цикл проверки фактов...");
+
+        String searchQuery = externalApiService.generateSearchQuery(text);
+        String evidence = externalApiService.searchEvidence(searchQuery);
+        String llmResponse = externalApiService.crossCheckFacts(text, evidence);
+
+        AnalysisResult result = parseAndSaveResult(chatId, messageId, text, llmResponse, evidence);
+
         callback.accept(result);
     }
-    
-    private AnalysisResult.Verdict determineVerdict(int score) {
-        if (score >= warningThreshold) {
-            return AnalysisResult.Verdict.REAL;
-        } else if (score >= fakeThreshold) {
-            return AnalysisResult.Verdict.NEEDS_CHECK;
+
+    public void updateWithComments(Long chatId, Long messageId, String comments) {
+        // Заглушка
+    }
+
+    // --- НОВЫЙ МЕТОД ГОЛОСОВАНИЯ ---
+    public AnalysisResult vote(Long userId, Long analysisId, boolean isLike) {
+        AnalysisResult analysis = repository.findById(analysisId)
+                .orElseThrow(() -> new RuntimeException("Анализ не найден"));
+
+        Optional<UserVote> existingVote = userVoteRepository.findByUserIdAndAnalysisResultId(userId, analysisId);
+
+        if (existingVote.isPresent()) {
+            UserVote vote = existingVote.get();
+            if (vote.isLike() == isLike) {
+                return analysis; // Уже так голосовал
+            }
+            // Меняем голос
+            if (isLike) {
+                analysis.setLikesCount(getSafeCount(analysis.getLikesCount()) + 1);
+                analysis.setDislikesCount(getSafeCount(analysis.getDislikesCount()) - 1);
+            } else {
+                analysis.setLikesCount(getSafeCount(analysis.getLikesCount()) - 1);
+                analysis.setDislikesCount(getSafeCount(analysis.getDislikesCount()) + 1);
+            }
+            vote.setLike(isLike);
+            userVoteRepository.save(vote);
         } else {
-            return AnalysisResult.Verdict.FAKE;
+            // Новый голос
+            UserVote newVote = UserVote.builder()
+                    .userId(userId)
+                    .analysisResult(analysis)
+                    .isLike(isLike)
+                    .build();
+            userVoteRepository.save(newVote);
+
+            if (isLike) {
+                analysis.setLikesCount(getSafeCount(analysis.getLikesCount()) + 1);
+            } else {
+                analysis.setDislikesCount(getSafeCount(analysis.getDislikesCount()) + 1);
+            }
         }
+
+        // Защита от минусов
+        if (analysis.getLikesCount() < 0) analysis.setLikesCount(0);
+        if (analysis.getDislikesCount() < 0) analysis.setDislikesCount(0);
+
+        return repository.save(analysis);
     }
-    
-    private String truncateText(String text, int maxLength) {
-        if (text == null) return "";
-        if (text.length() <= maxLength) return text;
-        return text.substring(0, maxLength) + "...";
+
+    private int getSafeCount(Integer count) {
+        return count == null ? 0 : count;
     }
-    
-    /**
-     * Форматирует результат анализа для отправки в Telegram
-     */
+    // ------------------------------
+
+    private AnalysisResult parseAndSaveResult(Long chatId, Long messageId, String text, String llmResponse, String evidence) {
+        int score = extractScore(llmResponse);
+        AnalysisResult.Verdict verdict = determineVerdict(score);
+
+        AnalysisResult result = AnalysisResult.builder()
+                .channelId(chatId)
+                .messageId(messageId)
+                .postText(text)
+                .credibilityScore(score)
+                .finalScore(score)
+                .verdict(verdict)
+                .analysisDetails(llmResponse + "\n\n=== ИСТОЧНИКИ ===\n" + evidence)
+                .likesCount(0)
+                .dislikesCount(0)
+                .build();
+
+        return repository.save(result);
+    }
+
     public String formatResult(AnalysisResult result) {
-        String emoji = switch (result.getVerdict()) {
-            case REAL -> "✅";
-            case NEEDS_CHECK -> "⚠️";
-            case FAKE -> "❌";
+        String icon = switch (result.getVerdict()) {
+            case REAL -> "REAL";
+            case FAKE -> "FAKE";
+            case NEEDS_CHECK -> "CHECK";
         };
-        
-        String verdictText = switch (result.getVerdict()) {
-            case REAL -> "ДОСТОВЕРНО";
-            case NEEDS_CHECK -> "ТРЕБУЕТ ПРОВЕРКИ";
-            case FAKE -> "ВЕРОЯТНЫЙ ФЕЙК";
-        };
-        
-        StringBuilder sb = new StringBuilder();
-        sb.append("🔍 <b>Анализ достоверности</b>\n");
-        sb.append("━━━━━━━━━━━━━━━━━━━━\n");
-        sb.append(String.format("📰 Новость: <b>%d%%</b> достоверность\n", result.getCredibilityScore()));
-        
-        if (result.getCommentsScore() != null && result.getCommentsScore() >= 0) {
-            sb.append(String.format("💬 Комментарии: <b>%d%%</b>\n", result.getCommentsScore()));
-            sb.append(String.format("📊 Итого: <b>%d%%</b>\n", result.getFinalScore()));
+
+        return String.format("""
+                %s <b>Результат проверки:</b>
+                
+                 <b>Достоверность:</b> %d%%
+                
+                    <b>Анализ:</b>
+                %s
+                """,
+                icon,
+                result.getCredibilityScore(),
+                result.getAnalysisDetails()
+        );
+    }
+
+    private int extractScore(String text) {
+        // Улучшенный поиск числа (понимает "**Score:** 90", "Оценка: 90" и т.д.)
+        Pattern pattern = Pattern.compile("(?i)(?:Score|Оценка|Достоверность)[^\\d]*(\\d{1,3})");
+        Matcher matcher = pattern.matcher(text);
+
+        if (matcher.find()) {
+            try {
+                int score = Integer.parseInt(matcher.group(1));
+                return Math.min(100, Math.max(0, score));
+            } catch (NumberFormatException e) {
+                return 50;
+            }
         }
-        
-        sb.append("━━━━━━━━━━━━━━━━━━━━\n");
-        sb.append(String.format("%s <b>Вердикт: %s</b>\n", emoji, verdictText));
-        
-        if (result.getAnalysisDetails() != null && !result.getAnalysisDetails().isBlank()) {
-            sb.append("\n💡 ").append(result.getAnalysisDetails());
-        }
-        
-        return sb.toString();
+        return 50;
+    }
+
+
+    private AnalysisResult.Verdict determineVerdict(int score) {
+        if (score >= 70) return AnalysisResult.Verdict.REAL;
+        if (score <= 40) return AnalysisResult.Verdict.FAKE;
+        return AnalysisResult.Verdict.NEEDS_CHECK;
     }
 }
