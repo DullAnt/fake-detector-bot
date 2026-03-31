@@ -1,16 +1,12 @@
 package com.fakedetector.UserVote;
 
-import com.fakedetector.entity.AnalysisResult;
+import com.fakedetector.entity.CheckedPost;
 import jakarta.persistence.*;
-import lombok.AllArgsConstructor;
-import lombok.Builder;
-import lombok.Data;
-import lombok.NoArgsConstructor;
-
+import lombok.*;
 
 @Entity
 @Table(name = "user_votes", uniqueConstraints = {
-        @UniqueConstraint(columnNames = {"user_id", "analysis_id"})
+        @UniqueConstraint(columnNames = {"user_id", "post_id"})
 })
 @Data
 @NoArgsConstructor
@@ -25,10 +21,10 @@ public class UserVote {
     @Column(name = "user_id", nullable = false)
     private Long userId;
 
-    @ManyToOne
-    @JoinColumn(name = "analysis_id", nullable = false)
-    private AnalysisResult analysisResult;
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "post_id", nullable = false)
+    private CheckedPost post;
 
-    @Column(name = "is_like")
-    private boolean isLike; // true = лайк, false = дизлайк
+    @Column(name = "is_like", nullable = false)
+    private boolean isLike;
 }

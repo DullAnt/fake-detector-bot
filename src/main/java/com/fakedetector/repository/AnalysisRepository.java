@@ -9,10 +9,12 @@ import java.util.Optional;
 
 @Repository
 public interface AnalysisRepository extends JpaRepository<AnalysisResult, Long> {
-    
-    Optional<AnalysisResult> findByChannelIdAndMessageId(Long channelId, Long messageId);
-    
-    List<AnalysisResult> findByChannelIdOrderByCreatedAtDesc(Long channelId);
-    
-    List<AnalysisResult> findByVerdictOrderByCreatedAtDesc(AnalysisResult.Verdict verdict);
+
+    Optional<AnalysisResult> findFirstByPost_IdAndLatestTrue(Long postId);
+
+    List<AnalysisResult> findTop5ByPost_IdOrderByCreatedAtDesc(Long postId);
+
+    List<AnalysisResult> findByPost_IdAndLatestTrue(Long postId);
+
+    long countByPost_Id(Long postId);
 }

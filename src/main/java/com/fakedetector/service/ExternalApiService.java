@@ -18,71 +18,81 @@ public class ExternalApiService {
     @Value("${ollama.model}")
     private String ollamaModel;
 
-    // Хардкодим ключ, чтобы быстрее запустить, или вынеси в application.yml
-    private final String TAVILY_API_KEY = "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";
-    private final String TAVILY_URL = "https://api.tavily.com/search";
+    @Value("${tavily.api-key}")
+    private String tavilyApiKey;
+
+    private static final String TAVILY_URL = "https://api.tavily.com/search";
 
     private final RestTemplate restTemplate = new RestTemplate();
 
-    /**
-     * 1. Генерируем поисковый запрос из текста новости с помощью Ollama
-     */
     public String generateSearchQuery(String originalText) {
-        String prompt = "Проанализируй этот текст и составь ОДИН короткий поисковый запрос (5-7 слов) для Google, " +
-                "чтобы проверить факты на достоверность. Верни ТОЛЬКО сам запрос без кавычек и лишних слов.\n\n" +
+        String prompt = "Проанализируй этот текст и составь ОДИН короткий поисковый запрос (5-7 слов) " +
+                "для проверки фактов. Верни ТОЛЬКО сам запрос без кавычек и лишних слов.\n\n" +
                 "Текст: " + originalText;
 
         return callOllama(prompt).trim();
     }
 
-    /**
-     * 2. Ищем информацию через Tavily
-     */
     public String searchEvidence(String query) {
         try {
-            log.info("🔍 Ищу в Tavily: {}", query);
+            log.info("Ищу в Tavily: {}", query);
+
             ExternalServiceDto.TavilyRequest request = new ExternalServiceDto.TavilyRequest(
-                    TAVILY_API_KEY, query, "basic", false, 3
+                    tavilyApiKey,
+                    query,
+                    "basic",
+                    false,
+                    3
             );
 
             ExternalServiceDto.TavilyResponse response = restTemplate.postForObject(
-                    TAVILY_URL, request, ExternalServiceDto.TavilyResponse.class
+                    TAVILY_URL,
+                    request,
+                    ExternalServiceDto.TavilyResponse.class
             );
 
-            if (response != null && response.getResults() != null) {
+            if (response != null && response.getResults() != null && !response.getResults().isEmpty()) {
                 return response.getResults().stream()
-                        .map(r -> "Источник: " + r.getTitle() + " (" + r.getUrl() + ")\nФакты: " + r.getContent())
+                        .map(r -> "Источник: " + safe(r.getTitle()) +
+                                " (" + safe(r.getUrl()) + ")\nФакты: " + safe(r.getContent()))
                         .collect(Collectors.joining("\n---\n"));
             }
         } catch (Exception e) {
-            log.error("Ошибка Tavily: {}", e.getMessage());
+            log.error("Ошибка Tavily: {}", e.getMessage(), e);
         }
-        return "Не удалось найти информацию в внешних источниках.";
+
+        return "Не удалось найти информацию во внешних источниках.";
     }
 
-    /**
-     * 3. Финальный анализ: Сверка текста и найденных фактов
-     */
-    public String crossCheckFacts(String claim, String evidence) {
+    public String crossCheckFacts(String claim, String evidence, String previousContext) {
         String prompt = String.format("""
-                Ты эксперт по проверке фактов (Fact-Checker).
-                
-                ИСХОДНЫЙ ТЕКСТ (ЗАЯВЛЕНИЕ):
+                Ты эксперт по проверке фактов.
+
+                ИСХОДНЫЙ ТЕКСТ:
                 %s
-                
+
                 НАЙДЕННЫЕ ФАКТЫ ИЗ ИНТЕРНЕТА:
                 %s
-                
+
+                ДОПОЛНИТЕЛЬНЫЙ КОНТЕКСТ ИЗ ПРЕДЫДУЩИХ ПРОВЕРОК:
+                %s
+
+                ВАЖНО:
+                1. Используй предыдущий контекст только как справочную информацию.
+                2. Не доверяй прошлым ответам без подтверждения текущими источниками.
+                3. Если новые источники сильнее старых, опирайся на новые.
+
                 ЗАДАЧА:
-                Сравни исходный текст с найденными фактами.
-                1. Оцени достоверность в процентах (0 - ложь, 100 - правда).
-                2. Напиши краткий вердикт на русском языке.
-                3. Укажи, есть ли противоречия.
-                
+                1. Оцени достоверность в процентах от 0 до 100.
+                2. Дай краткий вердикт на русском.
+                3. Укажи противоречия.
+                4. Кратко объясни, почему сделан такой вывод.
+
                 ФОРМАТ ОТВЕТА:
                 Score: [число]
-                Вердикт: [Текст вердикта]
-                """, claim, evidence);
+                Вердикт: [текст]
+                Уточнения: [краткое объяснение]
+                """, claim, evidence, previousContext);
 
         return callOllama(prompt);
     }
@@ -90,16 +100,27 @@ public class ExternalApiService {
     private String callOllama(String prompt) {
         try {
             ExternalServiceDto.OllamaRequest request = new ExternalServiceDto.OllamaRequest(
-                    ollamaModel, prompt, false
+                    ollamaModel,
+                    prompt,
+                    false
             );
+
             String url = ollamaUrl + "/api/generate";
+
             ExternalServiceDto.OllamaResponse response = restTemplate.postForObject(
-                    url, request, ExternalServiceDto.OllamaResponse.class
+                    url,
+                    request,
+                    ExternalServiceDto.OllamaResponse.class
             );
+
             return response != null ? response.getResponse() : "Ошибка генерации";
         } catch (Exception e) {
-            log.error("Ошибка Ollama: {}", e.getMessage());
+            log.error("Ошибка Ollama: {}", e.getMessage(), e);
             return "Ошибка связи с нейросетью";
         }
+    }
+
+    private String safe(String value) {
+        return value == null ? "" : value;
     }
 }

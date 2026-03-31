@@ -1,10 +1,8 @@
 package com.fakedetector.entity;
 
 import jakarta.persistence.*;
-import lombok.Data;
-import lombok.NoArgsConstructor;
-import lombok.AllArgsConstructor;
-import lombok.Builder;
+import lombok.*;
+import org.hibernate.annotations.CreationTimestamp;
 
 import java.time.LocalDateTime;
 
@@ -20,63 +18,48 @@ public class AnalysisResult {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "post_id", nullable = false)
+    private CheckedPost post;
+
     @Column(name = "channel_id")
     private Long channelId;
+
+    @Column(name = "user_id")
+    private Long userId;
 
     @Column(name = "message_id")
     private Long messageId;
 
-    @Column(name = "post_text", columnDefinition = "TEXT")
-    private String postText;
+    @Column(name = "analysis_version", nullable = false)
+    private Integer analysisVersion;
 
-    @Column(name = "credibility_score")
-    private Integer credibilityScore;
+    @Column(name = "is_latest", nullable = false)
+    private Boolean latest;
 
-    @Column(name = "comments_score")
-    private Integer commentsScore;
+    @Column(name = "credibility_score", nullable = false)
+    private int credibilityScore;
 
-    @Column(name = "final_score")
-    private Integer finalScore;
-
-    // --- НОВЫЕ ПОЛЯ ---
-    @Column(name = "likes_count")
-    @Builder.Default
-    private Integer likesCount = 0;
-
-    @Column(name = "dislikes_count")
-    @Builder.Default
-    private Integer dislikesCount = 0;
-    // ------------------
+    @Column(name = "final_score", nullable = false)
+    private int finalScore;
 
     @Enumerated(EnumType.STRING)
-    @Column(name = "verdict")
+    @Column(name = "verdict", nullable = false)
     private Verdict verdict;
 
     @Column(name = "analysis_details", columnDefinition = "TEXT")
     private String analysisDetails;
 
-    @Column(name = "created_at")
+    @Column(name = "used_previous_context", nullable = false)
+    private Boolean usedPreviousContext;
+
+    @CreationTimestamp
+    @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
 
-    @Column(name = "updated_at")
-    private LocalDateTime updatedAt;
-
-    @PrePersist
-    protected void onCreate() {
-        createdAt = LocalDateTime.now();
-        updatedAt = LocalDateTime.now();
-        if (likesCount == null) likesCount = 0;
-        if (dislikesCount == null) dislikesCount = 0;
-    }
-
-    @PreUpdate
-    protected void onUpdate() {
-        updatedAt = LocalDateTime.now();
-    }
-
     public enum Verdict {
-        REAL,           // > 70%
-        NEEDS_CHECK,    // 40-70%
-        FAKE            // < 40%
+        REAL,
+        FAKE,
+        NEEDS_CHECK
     }
 }

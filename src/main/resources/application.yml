@@ -32,3 +32,6 @@ ollama:
 analysis:
   fake-threshold: 40
   warning-threshold: 70
+
+tavily:
+  api-key: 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

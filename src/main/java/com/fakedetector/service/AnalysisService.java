@@ -1,155 +1,330 @@
 package com.fakedetector.service;
 
-import com.fakedetector.entity.AnalysisResult;
 import com.fakedetector.UserVote.UserVote;
-import com.fakedetector.repository.AnalysisRepository;
 import com.fakedetector.UserVote.UserVoteRepository;
+import com.fakedetector.entity.AnalysisComment;
+import com.fakedetector.entity.AnalysisResult;
+import com.fakedetector.entity.CheckedPost;
+import com.fakedetector.repository.AnalysisRepository;
+import com.fakedetector.repository.CheckedPostRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 @Service
 @Slf4j
 @RequiredArgsConstructor
 public class AnalysisService {
 
-    private final AnalysisRepository repository;
+    private final AnalysisRepository analysisRepository;
+    private final CheckedPostRepository checkedPostRepository;
     private final UserVoteRepository userVoteRepository;
+    private final CheckedPostService checkedPostService;
+    private final CommentService commentService;
     private final ExternalApiService externalApiService;
 
+    @Value("${analysis.fake-threshold:40}")
+    private int fakeThreshold;
+
+    @Value("${analysis.warning-threshold:70}")
+    private int warningThreshold;
+
     @Async
-    public void analyzePostAsync(Long chatId, Long messageId, String text, Consumer<AnalysisResult> callback) {
-        log.info("  Начинаю полный цикл проверки фактов...");
+    public void analyzePostAsync(
+            Long chatId,
+            Long userId,
+            Long messageId,
+            String text,
+            boolean forceRecheck,
+            Consumer<AnalysisResult> callback
+    ) {
+        try {
+            CheckedPost post = checkedPostService.getOrCreatePost(text);
 
-        String searchQuery = externalApiService.generateSearchQuery(text);
+            if (!forceRecheck) {
+                Optional<AnalysisResult> existingLatest =
+                        analysisRepository.findFirstByPost_IdAndLatestTrue(post.getId());
+
+                if (existingLatest.isPresent()) {
+                    callback.accept(existingLatest.get());
+                    return;
+                }
+            }
+
+            AnalysisResult result = createNewAnalysis(post, chatId, userId, messageId, forceRecheck);
+            callback.accept(result);
+        } catch (Exception e) {
+            log.error("Ошибка analyzePostAsync", e);
+            throw e;
+        }
+    }
+
+    @Async
+    public void recheckPostAsync(
+            Long postId,
+            Long chatId,
+            Long userId,
+            Long messageId,
+            Consumer<AnalysisResult> callback
+    ) {
+        try {
+            CheckedPost post = checkedPostService.getPostOrThrow(postId);
+            AnalysisResult result = createNewAnalysis(post, chatId, userId, messageId, true);
+            callback.accept(result);
+        } catch (Exception e) {
+            log.error("Ошибка recheckPostAsync", e);
+            throw e;
+        }
+    }
+
+    @Transactional
+    public AnalysisResult createNewAnalysis(
+            CheckedPost post,
+            Long chatId,
+            Long userId,
+            Long messageId,
+            boolean usePreviousContext
+    ) {
+        String searchQuery = externalApiService.generateSearchQuery(post.getOriginalText());
         String evidence = externalApiService.searchEvidence(searchQuery);
-        String llmResponse = externalApiService.crossCheckFacts(text, evidence);
+        String previousContext = buildPreviousContext(post.getId());
 
-        AnalysisResult result = parseAndSaveResult(chatId, messageId, text, llmResponse, evidence);
+        String analysisText = externalApiService.crossCheckFacts(
+                post.getOriginalText(),
+                evidence,
+                previousContext
+        );
 
-        callback.accept(result);
+        int score = extractScore(analysisText);
+        AnalysisResult.Verdict verdict = determineVerdict(score);
+        int nextVersion = (post.getLastAnalysisVersion() == null ? 0 : post.getLastAnalysisVersion()) + 1;
+
+        List<AnalysisResult> oldLatestList = analysisRepository.findByPost_IdAndLatestTrue(post.getId());
+        for (AnalysisResult old : oldLatestList) {
+            old.setLatest(false);
+        }
+        if (!oldLatestList.isEmpty()) {
+            analysisRepository.saveAll(oldLatestList);
+        }
+
+        AnalysisResult result = AnalysisResult.builder()
+                .post(post)
+                .channelId(chatId)
+                .userId(userId)
+                .messageId(messageId)
+                .analysisVersion(nextVersion)
+                .latest(true)
+                .credibilityScore(score)
+                .finalScore(calculateFinalScore(
+                        score,
+                        safeCount(post.getLikesCount()),
+                        safeCount(post.getDislikesCount())
+                ))
+                .verdict(verdict)
+                .analysisDetails(analysisText + "\n\n=== ИСТОЧНИКИ ===\n" + evidence)
+                .usedPreviousContext(usePreviousContext)
+                .build();
+
+        AnalysisResult saved = analysisRepository.save(result);
+
+        post.setLastAnalysisVersion(nextVersion);
+        checkedPostRepository.save(post);
+
+        return saved;
     }
 
-    public void updateWithComments(Long chatId, Long messageId, String comments) {
-        // Заглушка
+    @Transactional(readOnly = true)
+    public AnalysisResult getLatestAnalysisOrThrow(Long postId) {
+        return analysisRepository.findFirstByPost_IdAndLatestTrue(postId)
+                .orElseThrow(() -> new RuntimeException("Последний анализ не найден"));
     }
 
-    // --- НОВЫЙ МЕТОД ГОЛОСОВАНИЯ ---
-    public AnalysisResult vote(Long userId, Long analysisId, boolean isLike) {
-        AnalysisResult analysis = repository.findById(analysisId)
-                .orElseThrow(() -> new RuntimeException("Анализ не найден"));
+    @Transactional
+    public CheckedPost vote(Long userId, Long postId, boolean isLike) {
+        CheckedPost post = checkedPostRepository.findById(postId)
+                .orElseThrow(() -> new RuntimeException("Пост не найден"));
 
-        Optional<UserVote> existingVote = userVoteRepository.findByUserIdAndAnalysisResultId(userId, analysisId);
+        Optional<UserVote> existingVote = userVoteRepository.findByUserIdAndPost_Id(userId, postId);
 
         if (existingVote.isPresent()) {
             UserVote vote = existingVote.get();
+
             if (vote.isLike() == isLike) {
-                return analysis; // Уже так голосовал
+                return post;
             }
-            // Меняем голос
-            if (isLike) {
-                analysis.setLikesCount(getSafeCount(analysis.getLikesCount()) + 1);
-                analysis.setDislikesCount(getSafeCount(analysis.getDislikesCount()) - 1);
+
+            if (vote.isLike()) {
+                post.setLikesCount(Math.max(0, safeCount(post.getLikesCount()) - 1));
+                post.setDislikesCount(safeCount(post.getDislikesCount()) + 1);
             } else {
-                analysis.setLikesCount(getSafeCount(analysis.getLikesCount()) - 1);
-                analysis.setDislikesCount(getSafeCount(analysis.getDislikesCount()) + 1);
+                post.setDislikesCount(Math.max(0, safeCount(post.getDislikesCount()) - 1));
+                post.setLikesCount(safeCount(post.getLikesCount()) + 1);
             }
+
             vote.setLike(isLike);
             userVoteRepository.save(vote);
         } else {
-            // Новый голос
-            UserVote newVote = UserVote.builder()
+            UserVote vote = UserVote.builder()
                     .userId(userId)
-                    .analysisResult(analysis)
+                    .post(post)
                     .isLike(isLike)
                     .build();
-            userVoteRepository.save(newVote);
+
+            userVoteRepository.save(vote);
 
             if (isLike) {
-                analysis.setLikesCount(getSafeCount(analysis.getLikesCount()) + 1);
+                post.setLikesCount(safeCount(post.getLikesCount()) + 1);
             } else {
-                analysis.setDislikesCount(getSafeCount(analysis.getDislikesCount()) + 1);
+                post.setDislikesCount(safeCount(post.getDislikesCount()) + 1);
             }
         }
 
-        // Защита от минусов
-        if (analysis.getLikesCount() < 0) analysis.setLikesCount(0);
-        if (analysis.getDislikesCount() < 0) analysis.setDislikesCount(0);
+        CheckedPost savedPost = checkedPostRepository.save(post);
 
-        return repository.save(analysis);
+        analysisRepository.findFirstByPost_IdAndLatestTrue(postId).ifPresent(latestAnalysis -> {
+            latestAnalysis.setFinalScore(calculateFinalScore(
+                    latestAnalysis.getCredibilityScore(),
+                    safeCount(savedPost.getLikesCount()),
+                    safeCount(savedPost.getDislikesCount())
+            ));
+            analysisRepository.save(latestAnalysis);
+        });
+
+        return savedPost;
     }
 
-    private int getSafeCount(Integer count) {
-        return count == null ? 0 : count;
-    }
-    // ------------------------------
+    private String buildPreviousContext(Long postId) {
+        List<AnalysisResult> previousAnalyses = analysisRepository.findTop5ByPost_IdOrderByCreatedAtDesc(postId);
+        List<AnalysisComment> comments = commentService.getLatestPublishedComments(postId);
 
-    private AnalysisResult parseAndSaveResult(Long chatId, Long messageId, String text, String llmResponse, String evidence) {
-        int score = extractScore(llmResponse);
-        AnalysisResult.Verdict verdict = determineVerdict(score);
+        String analysesBlock = previousAnalyses.stream()
+                .map(a -> String.format(
+                        "Версия #%d | Score=%d | Verdict=%s | Summary=%s",
+                        a.getAnalysisVersion(),
+                        a.getCredibilityScore(),
+                        a.getVerdict(),
+                        shorten(a.getAnalysisDetails(), 300)
+                ))
+                .collect(Collectors.joining("\n"));
 
-        AnalysisResult result = AnalysisResult.builder()
-                .channelId(chatId)
-                .messageId(messageId)
-                .postText(text)
-                .credibilityScore(score)
-                .finalScore(score)
-                .verdict(verdict)
-                .analysisDetails(llmResponse + "\n\n=== ИСТОЧНИКИ ===\n" + evidence)
-                .likesCount(0)
-                .dislikesCount(0)
-                .build();
+        String commentsBlock = comments.stream()
+                .map(c -> String.format(
+                        "%s: %s",
+                        c.getDisplayName() != null ? c.getDisplayName() : "Пользователь",
+                        shorten(c.getCommentText(), 200)
+                ))
+                .collect(Collectors.joining("\n"));
 
-        return repository.save(result);
-    }
+        return """
+                ПРЕДЫДУЩИЕ АНАЛИЗЫ И КОММЕНТАРИИ:
+                Используй это только как дополнительный контекст.
+                Не считай это доказательством без подтверждения источниками.
 
-    public String formatResult(AnalysisResult result) {
-        String icon = switch (result.getVerdict()) {
-            case REAL -> "REAL";
-            case FAKE -> "FAKE";
-            case NEEDS_CHECK -> "CHECK";
-        };
-
-        return String.format("""
-                %s <b>Результат проверки:</b>
-                
-                 <b>Достоверность:</b> %d%%
-                
-                    <b>Анализ:</b>
+                Анализы:
                 %s
-                """,
-                icon,
-                result.getCredibilityScore(),
-                result.getAnalysisDetails()
+
+                Комментарии пользователей:
+                %s
+                """.formatted(
+                analysesBlock.isBlank() ? "Нет предыдущих анализов" : analysesBlock,
+                commentsBlock.isBlank() ? "Нет комментариев" : commentsBlock
         );
     }
 
-    private int extractScore(String text) {
-        // Улучшенный поиск числа (понимает "**Score:** 90", "Оценка: 90" и т.д.)
-        Pattern pattern = Pattern.compile("(?i)(?:Score|Оценка|Достоверность)[^\\d]*(\\d{1,3})");
-        Matcher matcher = pattern.matcher(text);
+    private int calculateFinalScore(int aiScore, int likes, int dislikes) {
+        int delta = likes - dislikes;
+        int finalScore = aiScore + delta * 2;
+        return Math.max(0, Math.min(100, finalScore));
+    }
 
-        if (matcher.find()) {
-            try {
-                int score = Integer.parseInt(matcher.group(1));
-                return Math.min(100, Math.max(0, score));
-            } catch (NumberFormatException e) {
-                return 50;
+    public AnalysisResult.Verdict determineVerdict(int score) {
+        if (score <= fakeThreshold) {
+            return AnalysisResult.Verdict.FAKE;
+        }
+        if (score <= warningThreshold) {
+            return AnalysisResult.Verdict.NEEDS_CHECK;
+        }
+        return AnalysisResult.Verdict.REAL;
+    }
+
+    private int extractScore(String analysisText) {
+        try {
+            for (String line : analysisText.split("\n")) {
+                String trimmed = line.trim().toLowerCase();
+                if (trimmed.startsWith("score:")) {
+                    String digits = trimmed.replaceAll("[^0-9]", "");
+                    if (!digits.isEmpty()) {
+                        int value = Integer.parseInt(digits);
+                        return Math.max(0, Math.min(100, value));
+                    }
+                }
             }
+        } catch (Exception e) {
+            log.warn("Не удалось распарсить score: {}", e.getMessage());
         }
         return 50;
     }
 
+    public String formatResult(AnalysisResult result) {
+        CheckedPost post = result.getPost();
 
-    private AnalysisResult.Verdict determineVerdict(int score) {
-        if (score >= 70) return AnalysisResult.Verdict.REAL;
-        if (score <= 40) return AnalysisResult.Verdict.FAKE;
-        return AnalysisResult.Verdict.NEEDS_CHECK;
+        String icon = switch (result.getVerdict()) {
+            case REAL -> "✅ REAL";
+            case FAKE -> "❌ FAKE";
+            case NEEDS_CHECK -> "⚠️ NEEDS CHECK";
+        };
+
+        String cleanDetails = escapeHtml(result.getAnalysisDetails());
+
+        return """
+                %s <b>Результат проверки:</b>
+
+                <b>Достоверность:</b> %d%%
+                <b>Версия анализа:</b> #%d
+                <b>Лайки:</b> %d | <b>Дизлайки:</b> %d | <b>Комментарии:</b> %d
+
+                <b>Анализ:</b>
+                %s
+                """.formatted(
+                icon,
+                result.getFinalScore(),
+                result.getAnalysisVersion(),
+                safeCount(post.getLikesCount()),
+                safeCount(post.getDislikesCount()),
+                safeCount(post.getCommentsCount()),
+                cleanDetails
+        );
+    }
+
+    private String shorten(String text, int maxLength) {
+        if (text == null) {
+            return "";
+        }
+        String normalized = text.replaceAll("\\s+", " ").trim();
+        return normalized.length() <= maxLength
+                ? normalized
+                : normalized.substring(0, maxLength) + "...";
+    }
+
+    private String escapeHtml(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text
+                .replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;");
+    }
+
+    private int safeCount(Integer value) {
+        return value == null ? 0 : value;
     }
 }
